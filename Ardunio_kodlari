@@ -1,0 +1,394 @@
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <SPI.h>
+#include <MFRC522.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+
+// Röle çalışma mantığı
+// Çoğu röle modülü aktif LOW çalışır.
+#define ROLE_AKTIF LOW
+#define ROLE_PASIF HIGH
+
+// Wi-Fi ve MQTT Ayarları
+const char* ssid = "Burak";
+const char* password = "123456789";
+const char* mqtt_server = "broker.hivemq.com";
+
+WiFiClient espClient;
+PubSubClient client(espClient);
+
+// Pin Tanımlamaları
+#define KAPI_PIN  14
+#define LAMBA_PIN 13
+#define PIR_PIN   34
+#define MQ2_PIN   35
+
+// I2C Pinleri LCD İçin
+#define I2C_SDA 17
+#define I2C_SCL 16
+
+// RFID Pinleri
+#define RST_PIN 23
+#define SS_PIN  18
+#define SPI_SCK  19
+#define SPI_MISO 22
+#define SPI_MOSI 21
+
+MFRC522 rfid(SS_PIN, RST_PIN);
+
+// LCD Ekran Ayarları
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// Yetkili Kartlar
+String beyazKart = "6357ED37";
+String anahtarlik = "C203B0AB";
+String okulKarti = "5725344B";
+
+// Zamanlayıcı ve Durum Değişkenleri
+unsigned long sonHareketZamani = 0;
+const unsigned long lambaSuresi = 3000;
+bool lambaAcikMi = false;
+
+// Wi-Fi / MQTT kontrol değişkenleri
+unsigned long sonWifiDeneme = 0;
+unsigned long sonMqttDeneme = 0;
+const unsigned long wifiDenemeAraligi = 15000;
+const unsigned long mqttDenemeAraligi = 5000;
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  Serial.println("\n[SISTEM] Baslatiliyor...");
+
+  // Röle Pinleri
+  pinMode(KAPI_PIN, OUTPUT);
+  pinMode(LAMBA_PIN, OUTPUT);
+
+  // Röleler başlangıçta kapalı
+  digitalWrite(KAPI_PIN, ROLE_PASIF);
+  digitalWrite(LAMBA_PIN, ROLE_PASIF);
+
+  // Sensör Pinleri
+  pinMode(PIR_PIN, INPUT);
+
+  // LCD Başlatma
+  Wire.begin(I2C_SDA, I2C_SCL);
+  Wire.setClock(100000);
+  delay(1500);
+
+  lcd.init();
+  delay(200);
+  lcd.backlight();
+  lcd.clear();
+  delay(200);
+
+  lcd.setCursor(0, 0);
+  lcd.print("Sistem");
+  lcd.setCursor(0, 1);
+  lcd.print("Aciliyor...");
+
+  // RFID Başlatma
+  SPI.begin(SPI_SCK, SPI_MISO, SPI_MOSI, SS_PIN);
+  rfid.PCD_Init();
+
+  Serial.println("[SISTEM] RFID Modulu Hazir.");
+
+  // Wi-Fi ve MQTT Başlatma
+  wifiBaglan();
+
+  client.setServer(mqtt_server, 1883);
+  client.setCallback(callback);
+
+  ekraniSifirla();
+}
+
+void wifiBaglan() {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("WiFi");
+  lcd.setCursor(0, 1);
+  lcd.print("Baglaniyor...");
+
+  Serial.println("\n[WIFI] Baglaniliyor...");
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.begin(ssid, password);
+
+  unsigned long baslangic = millis();
+
+  while (WiFi.status() != WL_CONNECTED && millis() - baslangic < 15000) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\n[WIFI] Baglanti Basarili!");
+    Serial.print("[WIFI] IP Adresi: ");
+    Serial.println(WiFi.localIP());
+
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("WiFi Baglandi");
+    lcd.setCursor(0, 1);
+    lcd.print(WiFi.localIP());
+    delay(1500);
+  } else {
+    Serial.println("\n[WIFI] Baglanamadi!");
+    Serial.print("[WIFI] Durum Kodu: ");
+    Serial.println(WiFi.status());
+
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("WiFi Yok");
+    lcd.setCursor(0, 1);
+    lcd.print("Offline Mod");
+    delay(1500);
+  }
+}
+
+void wifiKontrol() {
+  if (WiFi.status() == WL_CONNECTED) {
+    return;
+  }
+
+  if (millis() - sonWifiDeneme < wifiDenemeAraligi) {
+    return;
+  }
+
+  sonWifiDeneme = millis();
+
+  Serial.println("[WIFI] Baglanti yok, tekrar deneniyor...");
+  WiFi.disconnect();
+  WiFi.begin(ssid, password);
+}
+
+void mqttKontrol() {
+  if (WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+
+  if (client.connected()) {
+    return;
+  }
+
+  if (millis() - sonMqttDeneme < mqttDenemeAraligi) {
+    return;
+  }
+
+  sonMqttDeneme = millis();
+
+  Serial.print("[MQTT] Sunucuya baglaniliyor... ");
+
+  String clientId = "ESP32Client-Burak-";
+  clientId += String(random(0xffff), HEX);
+
+  if (client.connect(clientId.c_str())) {
+    Serial.println("Baglandi!");
+
+    client.subscribe("guvenlik/kapi");
+    client.subscribe("guvenlik/lamba");
+
+    Serial.println("[MQTT] Topic abonelikleri tamam.");
+  } else {
+    Serial.print("Basarisiz. Hata kodu: ");
+    Serial.println(client.state());
+  }
+}
+
+// Telefondan Gelen Emirleri Okuma
+void callback(char* topic, byte* payload, unsigned int length) {
+  String mesaj = "";
+
+  for (int i = 0; i < length; i++) {
+    mesaj += (char)payload[i];
+  }
+
+  mesaj.trim();
+
+  Serial.print("\n[MQTT] Gelen Emir [");
+  Serial.print(topic);
+  Serial.print("] : ");
+  Serial.println(mesaj);
+
+  // Kapı Kontrolü
+  if (String(topic) == "guvenlik/kapi" && mesaj == "AC") {
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Telefondan Emir");
+    lcd.setCursor(0, 1);
+    lcd.print("Kapi Acildi");
+
+    digitalWrite(KAPI_PIN, ROLE_AKTIF);
+    Serial.println("-> TELEFONDAN EMIR: Kapi Acildi!");
+
+    delay(3000);
+
+    digitalWrite(KAPI_PIN, ROLE_PASIF);
+    Serial.println("-> TELEFONDAN EMIR: Kapi Kilitlendi!");
+
+    ekraniSifirla();
+  }
+
+  // Lamba Kontrolü
+  else if (String(topic) == "guvenlik/lamba") {
+    if (mesaj == "YAK") {
+      digitalWrite(LAMBA_PIN, ROLE_AKTIF);
+      lambaAcikMi = true;
+      sonHareketZamani = millis();
+
+      lcd.clear();
+      lcd.setCursor(0, 0);
+      lcd.print("Telefondan Emir");
+      lcd.setCursor(0, 1);
+      lcd.print("Lamba Yandi");
+
+      Serial.println("-> TELEFONDAN EMIR: Lamba Yandi!");
+    }
+
+    else if (mesaj == "SONDUR") {
+      digitalWrite(LAMBA_PIN, ROLE_PASIF);
+      lambaAcikMi = false;
+
+      lcd.clear();
+      lcd.setCursor(0, 0);
+      lcd.print("Telefondan Emir");
+      lcd.setCursor(0, 1);
+      lcd.print("Lamba Sondu");
+
+      Serial.println("-> TELEFONDAN EMIR: Lamba Sonduruldu!");
+
+      delay(1000);
+      ekraniSifirla();
+    }
+  }
+}
+
+// Ekranı normal haline döndüren yardımcı fonksiyon
+void ekraniSifirla() {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Sistem Hazir!");
+  lcd.setCursor(0, 1);
+  lcd.print("Kart Okutunuz");
+}
+
+void loop() {
+  wifiKontrol();
+  mqttKontrol();
+
+  if (client.connected()) {
+    client.loop();
+  }
+
+  // RFID Kart Okuma
+  if (rfid.PICC_IsNewCardPresent() && rfid.PICC_ReadCardSerial()) {
+    String okunanKart = "";
+
+    for (byte i = 0; i < rfid.uid.size; i++) {
+      okunanKart += String(rfid.uid.uidByte[i] < 0x10 ? "0" : "");
+      okunanKart += String(rfid.uid.uidByte[i], HEX);
+    }
+
+    okunanKart.toUpperCase();
+
+    Serial.print("\n=== KART OKUNDU === UID: ");
+    Serial.println(okunanKart);
+
+    lcd.clear();
+
+    if (okunanKart == beyazKart || okunanKart == anahtarlik || okunanKart == okulKarti) {
+      lcd.setCursor(0, 0);
+      lcd.print("Giris Basarili");
+      lcd.setCursor(0, 1);
+      lcd.print("Kapi Aciliyor");
+
+      Serial.println("-> GIRIS BASARILI! Kapi Aciliyor...");
+
+      digitalWrite(KAPI_PIN, ROLE_AKTIF);
+      delay(3000);
+      digitalWrite(KAPI_PIN, ROLE_PASIF);
+
+      Serial.println("-> Kapi Tekrar Kilitlendi.");
+    } else {
+      lcd.setCursor(0, 0);
+      lcd.print("HATA: Gecersiz");
+      lcd.setCursor(0, 1);
+      lcd.print("Erisim Red");
+
+      Serial.println("-> HATA: YETKISIZ KART! Kapi Acilamadi.");
+
+      delay(3000);
+    }
+
+    ekraniSifirla();
+    rfid.PICC_HaltA();
+    rfid.PCD_StopCrypto1();
+    delay(100);
+  }
+
+  // PIR Hareket Sensörü ve 30 Saniye Zamanlayıcı
+  int anlikHareket = digitalRead(PIR_PIN);
+
+  if (anlikHareket == HIGH) {
+    sonHareketZamani = millis();
+
+    if (!lambaAcikMi) {
+      digitalWrite(LAMBA_PIN, ROLE_AKTIF);
+      lambaAcikMi = true;
+
+      lcd.clear();
+      lcd.setCursor(0, 0);
+      lcd.print("Hareket Var");
+      lcd.setCursor(0, 1);
+      lcd.print("Lamba Yandi");
+
+      Serial.println("!!! HAREKET ALGILANDI !!! Lamba Yandi.");
+
+      if (client.connected()) {
+        client.publish("guvenlik/hareket", "ALARM: Hareket Var!");
+      }
+    }
+  } else {
+    if (lambaAcikMi && millis() - sonHareketZamani >= lambaSuresi) {
+      digitalWrite(LAMBA_PIN, ROLE_PASIF);
+      lambaAcikMi = false;
+
+      lcd.clear();
+      lcd.setCursor(0, 0);
+      lcd.print("Tasarruf Modu");
+      lcd.setCursor(0, 1);
+      lcd.print("Lamba Kapandi");
+
+      Serial.println("30 Sn Hareket Yok. Lamba Sondu.");
+
+      if (client.connected()) {
+        client.publish("guvenlik/hareket", "Guvenli: Lamba Sonduruldu.");
+      }
+
+      delay(2000);
+      ekraniSifirla();
+    }
+  }
+
+  // MQ-2 Gaz Sensörü Verisi Gönderme
+  static unsigned long sonGazGonderim = 0;
+
+  if (millis() - sonGazGonderim > 5000) {
+    int gazDegeri = analogRead(MQ2_PIN);
+
+    char gazMetni[10];
+    sprintf(gazMetni, "%d", gazDegeri);
+
+    Serial.print("[MQ2] Gaz Degeri: ");
+    Serial.println(gazDegeri);
+
+    if (client.connected()) {
+      client.publish("guvenlik/gaz_seviyesi", gazMetni);
+    }
+
+    sonGazGonderim = millis();
+  }
+}
